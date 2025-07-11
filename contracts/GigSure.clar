@@ -19,6 +19,9 @@
 (define-constant ERR_INSUFFICIENT_COVERAGE (err u108))
 (define-constant ERR_VOTING_ENDED (err u109))
 (define-constant ERR_ALREADY_VOTED (err u110))
+(define-constant ERR_REWARD_ALREADY_CLAIMED (err u111))
+(define-constant ERR_INSUFFICIENT_REWARD_BALANCE (err u112))
+(define-constant ERR_INVALID_REWARD_PERIOD (err u113))
 
 (define-constant COVERAGE_HEALTH u1)
 (define-constant COVERAGE_EQUIPMENT u2)
@@ -28,11 +31,17 @@
 (define-constant CLAIM_STATUS_APPROVED u1)
 (define-constant CLAIM_STATUS_REJECTED u2)
 
+(define-constant REPUTATION_SCALE u1000)
+(define-constant REWARD_PERCENTAGE u5)
+(define-constant BLOCKS_PER_REWARD_PERIOD u1008)
+
 (define-data-var total-pool-balance uint u0)
 (define-data-var next-member-id uint u1)
 (define-data-var next-claim-id uint u1)
 (define-data-var min-contribution uint u1000000)
 (define-data-var voting-period uint u144)
+(define-data-var reward-pool-balance uint u0)
+(define-data-var current-reward-period uint u1)
 
 (define-map members
   { member-id: uint }
@@ -73,6 +82,39 @@
 (define-map coverage-limits
   { coverage-type: uint }
   { max-amount: uint }
+)
+
+(define-map member-reputation
+  { member-id: uint }
+  {
+    reputation-score: uint,
+    total-votes-cast: uint,
+    accurate-votes: uint,
+    claims-submitted: uint,
+    claims-approved: uint,
+    last-activity-block: uint
+  }
+)
+
+(define-map member-rewards
+  { member-id: uint, reward-period: uint }
+  {
+    contribution-score: uint,
+    voting-score: uint,
+    total-reward: uint,
+    claimed: bool
+  }
+)
+
+(define-map period-metrics
+  { reward-period: uint }
+  {
+    total-contributions: uint,
+    total-votes: uint,
+    period-start-block: uint,
+    period-end-block: uint,
+    reward-pool-amount: uint
+  }
 )
 
 (define-private (get-member-by-address (address principal))
@@ -117,6 +159,129 @@
   )
 )
 
+(define-private (get-current-reward-period)
+  (+ (/ (- stacks-block-height u1) BLOCKS_PER_REWARD_PERIOD) u1)
+)
+
+(define-private (update-member-reputation (member-id uint) (vote-accurate bool))
+  (let
+    (
+      (current-reputation (default-to 
+        {
+          reputation-score: REPUTATION_SCALE,
+          total-votes-cast: u0,
+          accurate-votes: u0,
+          claims-submitted: u0,
+          claims-approved: u0,
+          last-activity-block: u0
+        }
+        (map-get? member-reputation { member-id: member-id })
+      ))
+    )
+    (map-set member-reputation
+      { member-id: member-id }
+      (merge current-reputation {
+        total-votes-cast: (+ (get total-votes-cast current-reputation) u1),
+        accurate-votes: (if vote-accurate 
+          (+ (get accurate-votes current-reputation) u1) 
+          (get accurate-votes current-reputation)
+        ),
+        last-activity-block: stacks-block-height,
+        reputation-score: (calculate-reputation-score 
+          (+ (get total-votes-cast current-reputation) u1)
+          (if vote-accurate 
+            (+ (get accurate-votes current-reputation) u1) 
+            (get accurate-votes current-reputation)
+          )
+          (get claims-submitted current-reputation)
+          (get claims-approved current-reputation)
+        )
+      })
+    )
+  )
+)
+
+(define-private (calculate-reputation-score (total-votes uint) (accurate-votes uint) (claims-submitted uint) (claims-approved uint))
+  (let
+    (
+      (voting-accuracy (if (> total-votes u0) 
+        (/ (* accurate-votes REPUTATION_SCALE) total-votes) 
+        REPUTATION_SCALE
+      ))
+      (claim-success-rate (if (> claims-submitted u0) 
+        (/ (* claims-approved REPUTATION_SCALE) claims-submitted) 
+        REPUTATION_SCALE
+      ))
+      (activity-bonus (if (> total-votes u10) u100 u0))
+    )
+    (+ (/ voting-accuracy u2) (/ claim-success-rate u2) activity-bonus)
+  )
+)
+
+(define-private (update-period-metrics (reward-period uint) (contribution-amount uint) (vote-count uint))
+  (let
+    (
+      (current-metrics (default-to 
+        {
+          total-contributions: u0,
+          total-votes: u0,
+          period-start-block: (* (- reward-period u1) BLOCKS_PER_REWARD_PERIOD),
+          period-end-block: (- (* reward-period BLOCKS_PER_REWARD_PERIOD) u1),
+          reward-pool-amount: u0
+        }
+        (map-get? period-metrics { reward-period: reward-period })
+      ))
+    )
+    (map-set period-metrics
+      { reward-period: reward-period }
+      (merge current-metrics {
+        total-contributions: (+ (get total-contributions current-metrics) contribution-amount),
+        total-votes: (+ (get total-votes current-metrics) vote-count)
+      })
+    )
+  )
+)
+
+(define-private (calculate-member-reward (member-id uint) (reward-period uint))
+  (let
+    (
+      (member-reputation-data (map-get? member-reputation { member-id: member-id }))
+      (period-data (map-get? period-metrics { reward-period: reward-period }))
+      (member-data (map-get? members { member-id: member-id }))
+    )
+    (match member-reputation-data
+      reputation (match period-data
+        period (match member-data
+          member (let
+            (
+              (contribution-score (if (> (get total-contributions period) u0)
+                (/ (* (get total-contributed member) REPUTATION_SCALE) (get total-contributions period))
+                u0
+              ))
+              (voting-score (if (> (get total-votes period) u0)
+                (/ (* (get total-votes-cast reputation) REPUTATION_SCALE) (get total-votes period))
+                u0
+              ))
+              (reputation-multiplier (/ (get reputation-score reputation) REPUTATION_SCALE))
+              (base-reward (/ (get reward-pool-amount period) u100))
+              (total-reward (/ (* base-reward (+ contribution-score voting-score) reputation-multiplier) REPUTATION_SCALE))
+            )
+            (ok {
+              contribution-score: contribution-score,
+              voting-score: voting-score,
+              total-reward: total-reward,
+              claimed: false
+            })
+          )
+          (err ERR_MEMBER_NOT_FOUND)
+        )
+        (err ERR_INVALID_REWARD_PERIOD)
+      )
+      (err ERR_MEMBER_NOT_FOUND)
+    )
+  )
+)
+
 (define-public (initialize)
   (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
@@ -158,6 +323,26 @@
     (var-set next-member-id (+ member-id u1))
     (var-set total-pool-balance (+ (var-get total-pool-balance) contribution-amount))
     
+    (let
+      (
+        (reward-fee (/ (* contribution-amount REWARD_PERCENTAGE) u100))
+        (current-period (get-current-reward-period))
+      )
+      (var-set reward-pool-balance (+ (var-get reward-pool-balance) reward-fee))
+      (update-period-metrics current-period contribution-amount u0)
+      (map-set member-reputation
+        { member-id: member-id }
+        {
+          reputation-score: REPUTATION_SCALE,
+          total-votes-cast: u0,
+          accurate-votes: u0,
+          claims-submitted: u0,
+          claims-approved: u0,
+          last-activity-block: stacks-block-height
+        }
+      )
+    )
+    
     (ok member-id)
   )
 )
@@ -184,6 +369,16 @@
       )
       
       (var-set total-pool-balance (+ (var-get total-pool-balance) amount))
+      
+      (let
+        (
+          (reward-fee (/ (* amount REWARD_PERCENTAGE) u100))
+          (current-period (get-current-reward-period))
+        )
+        (var-set reward-pool-balance (+ (var-get reward-pool-balance) reward-fee))
+        (update-period-metrics current-period amount u0)
+      )
+      
       (ok true)
     )
   )
@@ -222,6 +417,31 @@
       )
       
       (var-set next-claim-id (+ claim-id u1))
+      
+      (let
+        (
+          (claimant-member-id (unwrap-panic (get-member-id-by-address tx-sender)))
+          (current-reputation (default-to 
+            {
+              reputation-score: REPUTATION_SCALE,
+              total-votes-cast: u0,
+              accurate-votes: u0,
+              claims-submitted: u0,
+              claims-approved: u0,
+              last-activity-block: u0
+            }
+            (map-get? member-reputation { member-id: claimant-member-id })
+          ))
+        )
+        (map-set member-reputation
+          { member-id: claimant-member-id }
+          (merge current-reputation {
+            claims-submitted: (+ (get claims-submitted current-reputation) u1),
+            last-activity-block: stacks-block-height
+          })
+        )
+      )
+      
       (ok claim-id)
     )
   )
@@ -262,6 +482,14 @@
         )
       )
       
+      (let
+        (
+          (voter-member-id (unwrap-panic (get-member-id-by-address tx-sender)))
+          (current-period (get-current-reward-period))
+        )
+        (update-period-metrics current-period u0 u1)
+      )
+      
       (ok true)
     )
   )
@@ -298,6 +526,29 @@
                 status: CLAIM_STATUS_APPROVED,
                 processed-block: (some stacks-block-height)
               })
+            )
+            (let
+              (
+                (claimant-member-id (unwrap-panic (get-member-id-by-address claimant)))
+                (current-reputation (default-to 
+                  {
+                    reputation-score: REPUTATION_SCALE,
+                    total-votes-cast: u0,
+                    accurate-votes: u0,
+                    claims-submitted: u0,
+                    claims-approved: u0,
+                    last-activity-block: u0
+                  }
+                  (map-get? member-reputation { member-id: claimant-member-id })
+                ))
+              )
+              (map-set member-reputation
+                { member-id: claimant-member-id }
+                (merge current-reputation {
+                  claims-approved: (+ (get claims-approved current-reputation) u1),
+                  last-activity-block: stacks-block-height
+                })
+              )
             )
           )
           (map-set claims
@@ -337,4 +588,93 @@
 
 (define-read-only (is-member-active (member-address principal))
   (is-member member-address)
+)
+
+(define-public (claim-reward (reward-period uint))
+  (let
+    (
+      (member-id-opt (get-member-id-by-address tx-sender))
+      (existing-reward (map-get? member-rewards { member-id: (unwrap! member-id-opt ERR_MEMBER_NOT_FOUND), reward-period: reward-period }))
+    )
+    (asserts! (is-some member-id-opt) ERR_MEMBER_NOT_FOUND)
+    (asserts! (< reward-period (get-current-reward-period)) ERR_INVALID_REWARD_PERIOD)
+    
+    (let
+      (
+        (member-id (unwrap-panic member-id-opt))
+        (reward-data (if (is-some existing-reward)
+          (unwrap-panic existing-reward)
+          (unwrap! (calculate-member-reward member-id reward-period) ERR_INVALID_REWARD_PERIOD)
+        ))
+      )
+      (asserts! (not (get claimed reward-data)) ERR_REWARD_ALREADY_CLAIMED)
+      (asserts! (>= (var-get reward-pool-balance) (get total-reward reward-data)) ERR_INSUFFICIENT_REWARD_BALANCE)
+      
+      (if (is-none existing-reward)
+        (map-set member-rewards
+          { member-id: member-id, reward-period: reward-period }
+          reward-data
+        )
+        true
+      )
+      
+      (try! (as-contract (stx-transfer? (get total-reward reward-data) tx-sender tx-sender)))
+      (var-set reward-pool-balance (- (var-get reward-pool-balance) (get total-reward reward-data)))
+      
+      (map-set member-rewards
+        { member-id: member-id, reward-period: reward-period }
+        (merge reward-data { claimed: true })
+      )
+      
+      (ok (get total-reward reward-data))
+    )
+  )
+)
+
+(define-public (finalize-reward-period (reward-period uint))
+  (let
+    (
+      (current-period (get-current-reward-period))
+      (period-data (map-get? period-metrics { reward-period: reward-period }))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (< reward-period current-period) ERR_INVALID_REWARD_PERIOD)
+    (asserts! (is-some period-data) ERR_INVALID_REWARD_PERIOD)
+    
+    (let
+      (
+        (period-reward-amount (/ (var-get reward-pool-balance) u4))
+      )
+      (map-set period-metrics
+        { reward-period: reward-period }
+        (merge (unwrap-panic period-data) { reward-pool-amount: period-reward-amount })
+      )
+      
+      (ok period-reward-amount)
+    )
+  )
+)
+
+(define-read-only (get-member-reputation (member-id uint))
+  (map-get? member-reputation { member-id: member-id })
+)
+
+(define-read-only (get-member-reward-info (member-id uint) (reward-period uint))
+  (map-get? member-rewards { member-id: member-id, reward-period: reward-period })
+)
+
+(define-read-only (get-period-metrics (reward-period uint))
+  (map-get? period-metrics { reward-period: reward-period })
+)
+
+(define-read-only (get-reward-pool-balance)
+  (var-get reward-pool-balance)
+)
+
+(define-read-only (get-current-period)
+  (get-current-reward-period)
+)
+
+(define-read-only (calculate-reward-preview (member-id uint) (reward-period uint))
+  (calculate-member-reward member-id reward-period)
 )
