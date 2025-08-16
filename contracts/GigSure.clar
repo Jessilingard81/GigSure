@@ -22,6 +22,9 @@
 (define-constant ERR_REWARD_ALREADY_CLAIMED (err u111))
 (define-constant ERR_INSUFFICIENT_REWARD_BALANCE (err u112))
 (define-constant ERR_INVALID_REWARD_PERIOD (err u113))
+(define-constant ERR_PREMIUM_CALCULATION_FAILED (err u114))
+(define-constant ERR_INVALID_RISK_TIER (err u115))
+(define-constant ERR_ADJUSTMENT_TOO_FREQUENT (err u116))
 
 (define-constant COVERAGE_HEALTH u1)
 (define-constant COVERAGE_EQUIPMENT u2)
@@ -35,6 +38,12 @@
 (define-constant REWARD_PERCENTAGE u5)
 (define-constant BLOCKS_PER_REWARD_PERIOD u1008)
 
+(define-constant RISK_TIER_LOW u1)
+(define-constant RISK_TIER_MEDIUM u2)
+(define-constant RISK_TIER_HIGH u3)
+(define-constant PREMIUM_ADJUSTMENT_PERIOD u504)
+(define-constant BASE_PREMIUM_MULTIPLIER u100)
+
 (define-data-var total-pool-balance uint u0)
 (define-data-var next-member-id uint u1)
 (define-data-var next-claim-id uint u1)
@@ -42,6 +51,8 @@
 (define-data-var voting-period uint u144)
 (define-data-var reward-pool-balance uint u0)
 (define-data-var current-reward-period uint u1)
+(define-data-var last-premium-adjustment uint u0)
+(define-data-var pool-health-score uint u100)
 
 (define-map members
   { member-id: uint }
@@ -114,6 +125,40 @@
     period-start-block: uint,
     period-end-block: uint,
     reward-pool-amount: uint
+  }
+)
+
+(define-map member-risk-profile
+  { member-id: uint }
+  {
+    risk-tier: uint,
+    claims-frequency: uint,
+    total-claims-amount: uint,
+    membership-duration: uint,
+    premium-multiplier: uint,
+    last-risk-assessment: uint
+  }
+)
+
+(define-map premium-history
+  { adjustment-period: uint }
+  {
+    base-premium: uint,
+    pool-health: uint,
+    total-claims: uint,
+    total-members: uint,
+    adjustment-factor: uint,
+    adjustment-block: uint
+  }
+)
+
+(define-map coverage-risk-metrics
+  { coverage-type: uint, assessment-period: uint }
+  {
+    claims-count: uint,
+    total-payout: uint,
+    member-count: uint,
+    risk-multiplier: uint
   }
 )
 
@@ -282,6 +327,189 @@
   )
 )
 
+(define-private (calculate-pool-health)
+  (let
+    (
+      (total-balance (var-get total-pool-balance))
+      (current-claims (get-active-claims-total))
+      (member-count (- (var-get next-member-id) u1))
+    )
+    (if (is-eq total-balance u0)
+      u50
+      (let
+        (
+          (balance-ratio (if (> current-claims u0) (/ (* total-balance u100) current-claims) u100))
+          (coverage-ratio (if (> member-count u0) (/ total-balance member-count) u0))
+          (health-score (/ (+ balance-ratio coverage-ratio) u2))
+        )
+        (if (> health-score u100) u100 health-score)
+      )
+    )
+  )
+)
+
+(define-private (get-active-claims-total)
+  (let
+    (
+      (claim-id u1)
+      (total-pending u0)
+    )
+    (fold check-claim-amount (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) u0)
+  )
+)
+
+(define-private (check-claim-amount (claim-id uint) (acc uint))
+  (match (map-get? claims { claim-id: claim-id })
+    claim (if (is-eq (get status claim) CLAIM_STATUS_PENDING)
+      (+ acc (get amount claim))
+      acc
+    )
+    acc
+  )
+)
+
+(define-private (calculate-member-risk-tier (member-id uint))
+  (let
+    (
+      (risk-profile (default-to
+        {
+          risk-tier: RISK_TIER_MEDIUM,
+          claims-frequency: u0,
+          total-claims-amount: u0,
+          membership-duration: u0,
+          premium-multiplier: BASE_PREMIUM_MULTIPLIER,
+          last-risk-assessment: u0
+        }
+        (map-get? member-risk-profile { member-id: member-id })
+      ))
+      (member-data (map-get? members { member-id: member-id }))
+    )
+    (match member-data
+      member (let
+        (
+          (membership-blocks (- stacks-block-height (get join-block member)))
+          (claims-ratio (if (> membership-blocks u0)
+            (/ (* (get claims-frequency risk-profile) u1000) membership-blocks)
+            u0
+          ))
+          (amount-ratio (if (> (get total-contributed member) u0)
+            (/ (* (get total-claims-amount risk-profile) u100) (get total-contributed member))
+            u0
+          ))
+        )
+        (if (and (< claims-ratio u50) (< amount-ratio u30))
+          RISK_TIER_LOW
+          (if (and (< claims-ratio u150) (< amount-ratio u70))
+            RISK_TIER_MEDIUM
+            RISK_TIER_HIGH
+          )
+        )
+      )
+      RISK_TIER_MEDIUM
+    )
+  )
+)
+
+(define-private (calculate-premium-multiplier (risk-tier uint) (pool-health uint))
+  (let
+    (
+      (base-multiplier (if (is-eq risk-tier RISK_TIER_LOW)
+        u80
+        (if (is-eq risk-tier RISK_TIER_MEDIUM)
+          u100
+          (if (is-eq risk-tier RISK_TIER_HIGH)
+            u130
+            u100
+          )
+        )
+      ))
+      (health-adjustment (if (< pool-health u30)
+        u150
+        (if (< pool-health u50)
+          u120
+          (if (< pool-health u80)
+            u100
+            u90
+          )
+        )
+      ))
+    )
+    (/ (* base-multiplier health-adjustment) u100)
+  )
+)
+
+(define-private (update-member-risk-profile (member-id uint) (claim-amount uint))
+  (let
+    (
+      (current-profile (default-to
+        {
+          risk-tier: RISK_TIER_MEDIUM,
+          claims-frequency: u0,
+          total-claims-amount: u0,
+          membership-duration: u0,
+          premium-multiplier: BASE_PREMIUM_MULTIPLIER,
+          last-risk-assessment: u0
+        }
+        (map-get? member-risk-profile { member-id: member-id })
+      ))
+      (new-tier (calculate-member-risk-tier member-id))
+      (pool-health (calculate-pool-health))
+    )
+    (map-set member-risk-profile
+      { member-id: member-id }
+      (merge current-profile {
+        risk-tier: new-tier,
+        claims-frequency: (+ (get claims-frequency current-profile) u1),
+        total-claims-amount: (+ (get total-claims-amount current-profile) claim-amount),
+        premium-multiplier: (calculate-premium-multiplier new-tier pool-health),
+        last-risk-assessment: stacks-block-height
+      })
+    )
+  )
+)
+
+(define-private (update-coverage-risk-metrics (coverage-type uint) (claim-amount uint))
+  (let
+    (
+      (current-period (/ stacks-block-height PREMIUM_ADJUSTMENT_PERIOD))
+      (current-metrics (default-to
+        {
+          claims-count: u0,
+          total-payout: u0,
+          member-count: u0,
+          risk-multiplier: u100
+        }
+        (map-get? coverage-risk-metrics { coverage-type: coverage-type, assessment-period: current-period })
+      ))
+    )
+    (map-set coverage-risk-metrics
+      { coverage-type: coverage-type, assessment-period: current-period }
+      (merge current-metrics {
+        claims-count: (+ (get claims-count current-metrics) u1),
+        total-payout: (+ (get total-payout current-metrics) claim-amount),
+        risk-multiplier: (calculate-coverage-risk-multiplier 
+          (+ (get claims-count current-metrics) u1)
+          (+ (get total-payout current-metrics) claim-amount)
+          (get member-count current-metrics)
+        )
+      })
+    )
+  )
+)
+
+(define-private (calculate-coverage-risk-multiplier (claims-count uint) (total-payout uint) (member-count uint))
+  (if (and (> member-count u0) (> claims-count u0))
+    (let
+      (
+        (claims-rate (/ (* claims-count u100) member-count))
+        (average-claim (/ total-payout claims-count))
+      )
+      (+ u100 (/ (+ claims-rate (/ average-claim u10000)) u2))
+    )
+    u100
+  )
+)
+
 (define-public (initialize)
   (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
@@ -339,6 +567,17 @@
           claims-submitted: u0,
           claims-approved: u0,
           last-activity-block: stacks-block-height
+        }
+      )
+      (map-set member-risk-profile
+        { member-id: member-id }
+        {
+          risk-tier: RISK_TIER_MEDIUM,
+          claims-frequency: u0,
+          total-claims-amount: u0,
+          membership-duration: u0,
+          premium-multiplier: BASE_PREMIUM_MULTIPLIER,
+          last-risk-assessment: stacks-block-height
         }
       )
     )
@@ -440,6 +679,8 @@
             last-activity-block: stacks-block-height
           })
         )
+        (update-member-risk-profile claimant-member-id amount)
+        (update-coverage-risk-metrics coverage-type amount)
       )
       
       (ok claim-id)
@@ -678,3 +919,163 @@
 (define-read-only (calculate-reward-preview (member-id uint) (reward-period uint))
   (calculate-member-reward member-id reward-period)
 )
+
+(define-public (adjust-premiums)
+  (let
+    (
+      (current-block stacks-block-height)
+      (last-adjustment (var-get last-premium-adjustment))
+      (pool-health (calculate-pool-health))
+      (current-period (/ current-block PREMIUM_ADJUSTMENT_PERIOD))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (>= (- current-block last-adjustment) PREMIUM_ADJUSTMENT_PERIOD) ERR_ADJUSTMENT_TOO_FREQUENT)
+    
+    (let
+      (
+        (member-count (- (var-get next-member-id) u1))
+        (total-claims (get-active-claims-total))
+        (adjustment-factor (calculate-adjustment-factor pool-health total-claims member-count))
+        (new-min-contribution (/ (* (var-get min-contribution) adjustment-factor) u100))
+      )
+      (var-set min-contribution new-min-contribution)
+      (var-set last-premium-adjustment current-block)
+      (var-set pool-health-score pool-health)
+      
+      (map-set premium-history
+        { adjustment-period: current-period }
+        {
+          base-premium: new-min-contribution,
+          pool-health: pool-health,
+          total-claims: total-claims,
+          total-members: member-count,
+          adjustment-factor: adjustment-factor,
+          adjustment-block: current-block
+        }
+      )
+      
+      (ok new-min-contribution)
+    )
+  )
+)
+
+(define-public (get-member-premium (member-address principal))
+  (let
+    (
+      (member-id-opt (get-member-id-by-address member-address))
+      (base-premium (var-get min-contribution))
+    )
+    (match member-id-opt
+      member-id (let
+        (
+          (risk-profile (map-get? member-risk-profile { member-id: member-id }))
+        )
+        (match risk-profile
+          profile (ok (/ (* base-premium (get premium-multiplier profile)) u100))
+          (ok base-premium)
+        )
+      )
+      (err ERR_MEMBER_NOT_FOUND)
+    )
+  )
+)
+
+(define-public (update-member-risk-assessment (member-address principal))
+  (let
+    (
+      (member-id-opt (get-member-id-by-address member-address))
+    )
+    (asserts! (is-some member-id-opt) ERR_MEMBER_NOT_FOUND)
+    
+    (let
+      (
+        (member-id (unwrap-panic member-id-opt))
+        (new-tier (calculate-member-risk-tier member-id))
+        (pool-health (calculate-pool-health))
+        (new-multiplier (calculate-premium-multiplier new-tier pool-health))
+        (current-profile (default-to
+          {
+            risk-tier: RISK_TIER_MEDIUM,
+            claims-frequency: u0,
+            total-claims-amount: u0,
+            membership-duration: u0,
+            premium-multiplier: BASE_PREMIUM_MULTIPLIER,
+            last-risk-assessment: u0
+          }
+          (map-get? member-risk-profile { member-id: member-id })
+        ))
+      )
+      (map-set member-risk-profile
+        { member-id: member-id }
+        (merge current-profile {
+          risk-tier: new-tier,
+          premium-multiplier: new-multiplier,
+          last-risk-assessment: stacks-block-height
+        })
+      )
+      
+      (ok new-tier)
+    )
+  )
+)
+
+(define-private (calculate-adjustment-factor (pool-health uint) (total-claims uint) (member-count uint))
+  (let
+    (
+      (health-factor (if (< pool-health u30)
+        u150
+        (if (< pool-health u50)
+          u125
+          (if (< pool-health u70)
+            u110
+            (if (< pool-health u90)
+              u100
+              u95
+            )
+          )
+        )
+      ))
+      (claims-factor (if (and (> member-count u0) (> total-claims u0))
+        (let
+          (
+            (claims-per-member (/ total-claims member-count))
+            (avg-contribution (/ (var-get total-pool-balance) member-count))
+          )
+          (if (> claims-per-member (/ avg-contribution u2))
+            u120
+            u100
+          )
+        )
+        u100
+      ))
+    )
+    (/ (+ health-factor claims-factor) u2)
+  )
+)
+
+(define-read-only (get-member-risk-profile (member-id uint))
+  (map-get? member-risk-profile { member-id: member-id })
+)
+
+(define-read-only (get-premium-history (adjustment-period uint))
+  (map-get? premium-history { adjustment-period: adjustment-period })
+)
+
+(define-read-only (get-coverage-risk-metrics (coverage-type uint) (assessment-period uint))
+  (map-get? coverage-risk-metrics { coverage-type: coverage-type, assessment-period: assessment-period })
+)
+
+(define-read-only (get-pool-health-score)
+  (calculate-pool-health)
+)
+
+(define-read-only (get-current-adjustment-period)
+  (/ stacks-block-height PREMIUM_ADJUSTMENT_PERIOD)
+)
+
+(define-read-only (can-adjust-premiums)
+  (>= (- stacks-block-height (var-get last-premium-adjustment)) PREMIUM_ADJUSTMENT_PERIOD)
+)
+
+
+
